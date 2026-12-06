@@ -1,0 +1,282 @@
+openapi: 3.0.3
+info:
+  title: Transaction Service API
+  description: Microservice for deposits, withdrawals, credit payments, card consumptions, and transaction history.
+  version: 1.0.0
+servers:
+  - url: http://localhost:8084/api/v1
+    description: Local Development Server
+tags:
+  - name: transactions
+    description: Banking transactions and movement history operations
+paths:
+  /transactions:
+    get:
+      tags:
+        - transactions
+      summary: Get all transactions
+      operationId: getAllTransactions
+      responses:
+        '200':
+          description: List of all transactions
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TransactionResponse'
+  /transactions/{id}:
+    get:
+      tags:
+        - transactions
+      summary: Get transaction by ID
+      operationId: getTransactionById
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Transaction details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionResponse'
+        '404':
+          description: Transaction not found
+    patch:
+      tags:
+        - transactions
+      summary: Partially update a transaction record and reconcile its product balance
+      operationId: patchTransaction
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionUpdateRequest'
+      responses:
+        '200':
+          description: Transaction updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionResponse'
+        '400':
+          description: Request fields do not satisfy the schema
+        '404':
+          description: Transaction or associated product not found
+        '422':
+          description: Updated amount violates product balance rules
+        '503':
+          description: Account Service or Credit Service is unavailable
+    delete:
+      tags:
+        - transactions
+      summary: Delete a transaction and reverse its product balance effect
+      operationId: deleteTransaction
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Transaction deleted and product balance reversed
+        '404':
+          description: Transaction or associated product not found
+        '422':
+          description: Reversing the transaction would violate product balance rules
+        '503':
+          description: Account Service or Credit Service is unavailable
+  /transactions/deposit:
+    post:
+      tags:
+        - transactions
+      summary: Make a deposit into a bank account
+      operationId: createDeposit
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionRequest'
+      responses:
+        '201':
+          description: Deposit processed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionResponse'
+        '400':
+          description: Request fields do not satisfy the schema
+        '404':
+          description: Account not found
+        '422':
+          description: Monthly movement limit or fixed-term date rule violated
+        '503':
+          description: Account Service is unavailable
+  /transactions/withdrawal:
+    post:
+      tags:
+        - transactions
+      summary: Make a withdrawal from a bank account
+      operationId: createWithdrawal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionRequest'
+      responses:
+        '201':
+          description: Withdrawal processed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionResponse'
+        '400':
+          description: Request fields do not satisfy the schema
+        '404':
+          description: Account not found
+        '422':
+          description: Insufficient funds, monthly movement limit exceeded, or invalid fixed-term date
+        '503':
+          description: Account Service is unavailable
+  /transactions/credit-payment:
+    post:
+      tags:
+        - transactions
+      summary: Make a payment towards a credit or credit card
+      operationId: createCreditPayment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionRequest'
+      responses:
+        '201':
+          description: Credit payment processed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionResponse'
+        '400':
+          description: Request fields do not satisfy the schema
+        '404':
+          description: Credit product not found
+        '422':
+          description: Payment amount exceeds outstanding debt
+        '503':
+          description: Credit Service is unavailable
+  /transactions/card-consumption:
+    post:
+      tags:
+        - transactions
+      summary: Charge a consumption to a credit card
+      operationId: createCardConsumption
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionRequest'
+      responses:
+        '201':
+          description: Consumption charged
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionResponse'
+        '400':
+          description: Request fields do not satisfy the schema
+        '404':
+          description: Credit product not found
+        '422':
+          description: Product is not a credit card or the amount exceeds available credit
+        '503':
+          description: Credit Service is unavailable
+  /transactions/product/{productId}:
+    get:
+      tags:
+        - transactions
+      summary: Get all movements for a specific bank product (account or credit)
+      operationId: getTransactionsByProductId
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: List of movements for the product
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TransactionResponse'
+
+components:
+  schemas:
+    TransactionRequest:
+      type: object
+      required:
+        - productId
+        - amount
+      properties:
+        productId:
+          type: string
+          example: "65f1a2b3c4d5e6f7a8b9c0d2"
+        amount:
+          type: number
+          format: decimal
+          minimum: 0.01
+          example: 250.00
+        description:
+          type: string
+          example: "ATM Withdrawal"
+    TransactionUpdateRequest:
+      type: object
+      properties:
+        amount:
+          type: number
+          format: decimal
+          minimum: 0.01
+          example: 300.00
+        description:
+          type: string
+          example: "Updated ATM Withdrawal description"
+    TransactionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          example: "65f1a2b3c4d5e6f7a8b9c0d4"
+        productId:
+          type: string
+        productCategory:
+          type: string
+          enum: [ACCOUNT, CREDIT]
+        transactionType:
+          type: string
+          enum: [DEPOSIT, WITHDRAWAL, CREDIT_PAYMENT, CARD_CONSUMPTION]
+        amount:
+          type: number
+          format: decimal
+        description:
+          type: string
+        transactionDate:
+          type: string
+          format: date-time
