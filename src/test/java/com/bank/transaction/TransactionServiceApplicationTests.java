@@ -20,7 +20,6 @@ import org.springframework.test.web.reactive.server.WebTestClient;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
 		"spring.cloud.config.enabled=false",
 		"spring.data.mongodb.auto-index-creation=false",
-		"spring.webflux.base-path=/api/v1",
 		"services.account.url=http://localhost:8082/api/v1/accounts",
 		"services.credit.url=http://localhost:8083/api/v1/credits"
 })
