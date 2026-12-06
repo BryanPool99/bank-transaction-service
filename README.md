@@ -12,7 +12,7 @@ Reactive Spring Boot microservice for account deposits and withdrawals, credit p
 
 ## Configuration
 
-The application name and Config Server import are the only bootstrap settings kept in this repository. The API base path (`/api/v1`), listening port, MongoDB URI/index setting, Account Service URL, and Credit Service URL are provided by `bank-config-repo/transaction-service.yml`.
+The application name and Config Server import are the only bootstrap settings kept in this repository. The API base path (`/api/v1`) is declared by the REST controller. The listening port, MongoDB URI/index setting, Account Service URL, and Credit Service URL are provided by `bank-config-repo/transaction-service.yml`.
 
 For local development, the shared configuration defaults to port `8084`, MongoDB at `mongodb://localhost:27017/db_transactions`, Account Service at `http://localhost:8082/api/v1/accounts`, and Credit Service at `http://localhost:8083/api/v1/credits`. Override values with environment variables such as `CONFIG_SERVER_URL`, `TRANSACTION_SERVER_PORT`, `MONGODB_TRANSACTION_URI`, `ACCOUNT_SERVICE_URL`, and `CREDIT_SERVICE_URL`; do not commit credentials or environment-specific secrets.
 
