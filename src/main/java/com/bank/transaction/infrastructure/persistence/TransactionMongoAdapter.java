@@ -73,7 +73,11 @@ public class TransactionMongoAdapter implements TransactionPersistencePort {
 				.countByProductIdAndProductCategoryAndTransactionTypeInAndTransactionDateBetween(
 						productId,
 						ProductCategory.ACCOUNT,
-						List.of(TransactionType.DEPOSIT, TransactionType.WITHDRAWAL),
+						List.of(
+								TransactionType.DEPOSIT,
+								TransactionType.WITHDRAWAL,
+								TransactionType.TRANSFER_OUT,
+								TransactionType.TRANSFER_IN),
 						from,
 						until.minusMillis(1)));
 	}

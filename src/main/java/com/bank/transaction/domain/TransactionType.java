@@ -6,6 +6,8 @@ package com.bank.transaction.domain;
 public enum TransactionType {
 	DEPOSIT(ProductCategory.ACCOUNT),
 	WITHDRAWAL(ProductCategory.ACCOUNT),
+	TRANSFER_OUT(ProductCategory.ACCOUNT),
+	TRANSFER_IN(ProductCategory.ACCOUNT),
 	CREDIT_PAYMENT(ProductCategory.CREDIT),
 	CARD_CONSUMPTION(ProductCategory.CREDIT);
 

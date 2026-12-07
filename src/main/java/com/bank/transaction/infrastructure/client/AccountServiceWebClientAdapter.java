@@ -6,10 +6,17 @@ import com.bank.transaction.application.exception.TransactionRuleViolationExcept
 import com.bank.transaction.application.port.out.AccountProductPort;
 import com.bank.transaction.domain.AccountProduct;
 import com.bank.transaction.domain.AccountType;
+import com.bank.transaction.domain.CustomerSegment;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Single;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerOperator;
 import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.Map;
+import org.springframework.cloud.client.loadbalancer.LoadBalanced;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Component;
@@ -23,6 +30,8 @@ import reactor.core.publisher.Mono;
 @Component
 public class AccountServiceWebClientAdapter implements AccountProductPort {
 
+	private final CircuitBreaker circuitBreaker = CircuitBreaker.ofDefaults("transaction-account-service");
+
 	private final WebClient webClient;
 
 	/**
@@ -32,7 +41,7 @@ public class AccountServiceWebClientAdapter implements AccountProductPort {
 	 * @param serviceUrl Account Service base URL
 	 */
 	public AccountServiceWebClientAdapter(
-			WebClient.Builder builder,
+			@LoadBalanced WebClient.Builder builder,
 			@Value("${services.account.url}") String serviceUrl) {
 		this.webClient = builder.baseUrl(serviceUrl).build();
 	}
@@ -53,6 +62,8 @@ public class AccountServiceWebClientAdapter implements AccountProductPort {
 				.bodyToMono(AccountServiceResponse.class)
 				.switchIfEmpty(Mono.error(new AccountServiceUnavailableException(
 						"Account service returned an empty account response")))
+				.timeout(Duration.ofSeconds(2))
+				.transformDeferred(CircuitBreakerOperator.of(circuitBreaker))
 				.onErrorMap(this::mapUnexpectedFailure);
 
 		return Single.fromPublisher(response.map(account -> toDomain(id, account)));
@@ -74,6 +85,8 @@ public class AccountServiceWebClientAdapter implements AccountProductPort {
 				.onStatus(HttpStatusCode::isError, this::mapServiceUnavailable)
 				.toBodilessEntity()
 				.then()
+				.timeout(Duration.ofSeconds(2))
+				.transformDeferred(CircuitBreakerOperator.of(circuitBreaker))
 				.onErrorMap(this::mapUnexpectedFailure);
 		return Completable.fromPublisher(response);
 	}
@@ -108,12 +121,27 @@ public class AccountServiceWebClientAdapter implements AccountProductPort {
 			throw new AccountServiceUnavailableException(
 					"Account service returned incomplete movement restrictions");
 		}
+		CustomerSegment customerSegment = customerSegment(response.customerSegment());
 		return new AccountProduct(
 				response.id(),
 				accountType,
 				response.balance(),
 				response.monthlyMovementLimit(),
-				response.allowedDayOfMonth());
+				response.allowedDayOfMonth(),
+				customerSegment,
+				response.openingBalance() == null ? response.balance() : response.openingBalance(),
+				response.openedAt() == null ? Instant.EPOCH : response.openedAt().toInstant());
+	}
+
+	private CustomerSegment customerSegment(String value) {
+		if (value == null) {
+			return CustomerSegment.STANDARD;
+		}
+		try {
+			return CustomerSegment.valueOf(value);
+		} catch (IllegalArgumentException exception) {
+			throw new AccountServiceUnavailableException("Account service returned an unknown customer segment");
+		}
 	}
 
 	/**
@@ -167,6 +195,9 @@ public class AccountServiceWebClientAdapter implements AccountProductPort {
 			String accountType,
 			BigDecimal balance,
 			Integer monthlyMovementLimit,
-			Integer allowedDayOfMonth) {
+			Integer allowedDayOfMonth,
+			String customerSegment,
+			BigDecimal openingBalance,
+			OffsetDateTime openedAt) {
 	}
 }
