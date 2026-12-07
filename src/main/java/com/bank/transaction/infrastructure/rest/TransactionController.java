@@ -5,8 +5,12 @@ import com.bank.transaction.infrastructure.rest.generated.api.TransactionsApi;
 import com.bank.transaction.infrastructure.rest.generated.model.TransactionRequest;
 import com.bank.transaction.infrastructure.rest.generated.model.TransactionResponse;
 import com.bank.transaction.infrastructure.rest.generated.model.TransactionUpdateRequest;
+import com.bank.transaction.infrastructure.rest.generated.model.TransferRequest;
+import com.bank.transaction.infrastructure.rest.generated.model.TransferResult;
+import com.bank.transaction.infrastructure.rest.generated.model.ProductReport;
 import io.reactivex.rxjava3.core.Single;
 import java.util.List;
+import java.time.OffsetDateTime;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -63,6 +67,13 @@ public class TransactionController implements TransactionsApi {
 				.map(transaction -> ResponseEntity.status(HttpStatus.CREATED).body(mapper.toResponse(transaction)));
 	}
 
+	@Override
+	public Single<ResponseEntity<TransferResult>> createTransfer(TransferRequest transferRequest) {
+		return transactionUseCase.transfer(mapper.toTransferCommand(transferRequest))
+				.map(mapper::toResponse)
+				.map(response -> ResponseEntity.status(HttpStatus.CREATED).body(response));
+	}
+
 	/**
 	 * {@inheritDoc}
 	 */
@@ -100,6 +111,30 @@ public class TransactionController implements TransactionsApi {
 		return transactionUseCase.findByProductId(productId)
 				.map(mapper::toResponse)
 				.toList()
+				.map(ResponseEntity::ok);
+	}
+
+	@Override
+	public Single<ResponseEntity<ProductReport>> getProductReport(
+			String productId,
+			OffsetDateTime from,
+			OffsetDateTime until) {
+		return transactionUseCase.reportByProduct(productId, from.toInstant(), until.toInstant())
+				.map(mapper::toResponse)
+				.map(ResponseEntity::ok);
+	}
+
+	@Override
+	public Single<ResponseEntity<List<TransactionResponse>>> getRecentDebitCardMovements(String accountId) {
+		return transactionUseCase.latestDebitCardMovements(accountId)
+				.map(transactions -> transactions.stream().map(mapper::toResponse).toList())
+				.map(ResponseEntity::ok);
+	}
+
+	@Override
+	public Single<ResponseEntity<List<TransactionResponse>>> getRecentCreditCardMovements(String creditCardId) {
+		return transactionUseCase.latestCreditCardMovements(creditCardId)
+				.map(transactions -> transactions.stream().map(mapper::toResponse).toList())
 				.map(ResponseEntity::ok);
 	}
 

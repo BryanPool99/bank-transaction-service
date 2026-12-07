@@ -3,6 +3,7 @@ package com.bank.transaction.application.service;
 import com.bank.transaction.application.exception.AccountServiceUnavailableException;
 import com.bank.transaction.application.exception.CreditServiceUnavailableException;
 import com.bank.transaction.application.exception.TransactionNotFoundException;
+import com.bank.transaction.application.exception.AccountNotFoundException;
 import com.bank.transaction.application.exception.TransactionRuleViolationException;
 import com.bank.transaction.application.port.in.TransactionUseCase;
 import com.bank.transaction.application.port.out.AccountProductPort;
@@ -13,10 +14,13 @@ import com.bank.transaction.domain.AccountType;
 import com.bank.transaction.domain.CreditProduct;
 import com.bank.transaction.domain.CreditType;
 import com.bank.transaction.domain.ProductCategory;
+import com.bank.transaction.domain.ProductReport;
 import com.bank.transaction.domain.Transaction;
 import com.bank.transaction.domain.TransactionCommand;
 import com.bank.transaction.domain.TransactionType;
 import com.bank.transaction.domain.TransactionUpdate;
+import com.bank.transaction.domain.TransferCommand;
+import com.bank.transaction.domain.TransferResult;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
@@ -25,7 +29,13 @@ import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.Duration;
+import java.math.RoundingMode;
+import java.util.Comparator;
+import java.util.List;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -46,6 +56,12 @@ public class TransactionService implements TransactionUseCase {
 
 	private final Clock clock;
 
+	private final int freeMovementsPerMonth;
+
+	private final BigDecimal commissionPerExcessMovement;
+
+	private final BigDecimal vipMinimumAverageDailyBalance;
+
 	/**
 	 * Creates the transaction service with persistence, product, and clock ports.
 	 *
@@ -59,10 +75,35 @@ public class TransactionService implements TransactionUseCase {
 			AccountProductPort accountProductPort,
 			CreditProductPort creditProductPort,
 			Clock clock) {
+		this(persistencePort, accountProductPort, creditProductPort, clock,
+				20, new BigDecimal("2.00"), new BigDecimal("500.00"));
+	}
+
+	@Autowired
+	public TransactionService(
+			TransactionPersistencePort persistencePort,
+			AccountProductPort accountProductPort,
+			CreditProductPort creditProductPort,
+			Clock clock,
+			@Value("${transaction.policy.free-movements-per-month:20}") int freeMovementsPerMonth,
+			@Value("${transaction.policy.commission-per-excess-movement:2.00}")
+			BigDecimal commissionPerExcessMovement,
+			@Value("${transaction.policy.vip-minimum-average-daily-balance:500.00}")
+			BigDecimal vipMinimumAverageDailyBalance) {
 		this.persistencePort = persistencePort;
 		this.accountProductPort = accountProductPort;
 		this.creditProductPort = creditProductPort;
 		this.clock = clock;
+		if (freeMovementsPerMonth < 0
+				|| commissionPerExcessMovement == null
+				|| commissionPerExcessMovement.signum() < 0
+				|| vipMinimumAverageDailyBalance == null
+				|| vipMinimumAverageDailyBalance.signum() < 0) {
+			throw new IllegalArgumentException("Transaction fee policy values must not be negative");
+		}
+		this.freeMovementsPerMonth = freeMovementsPerMonth;
+		this.commissionPerExcessMovement = commissionPerExcessMovement;
+		this.vipMinimumAverageDailyBalance = vipMinimumAverageDailyBalance;
 	}
 
 	/**
@@ -100,6 +141,49 @@ public class TransactionService implements TransactionUseCase {
 		return persistencePort.findByProductId(productId);
 	}
 
+	@Override
+	public Single<ProductReport> reportByProduct(String productId, Instant from, Instant until) {
+		if (productId == null || productId.isBlank() || from == null || until == null || !from.isBefore(until)) {
+			return Single.error(new TransactionRuleViolationException(
+					"Product identifier and a valid half-open date interval are required"));
+		}
+		return persistencePort.findByProductId(productId)
+				.toList()
+				.flatMap(allTransactions -> {
+					List<Transaction> transactions = allTransactions.stream()
+							.filter(transaction -> !transaction.transactionDate().isBefore(from)
+									&& transaction.transactionDate().isBefore(until))
+							.toList();
+					boolean accountProduct = allTransactions.stream()
+							.anyMatch(transaction -> transaction.productCategory() == ProductCategory.ACCOUNT);
+					if (!accountProduct) {
+						return Single.just(toReport(productId, from, until, transactions, allTransactions, null));
+					}
+					return accountProductPort.findById(productId)
+							.map(account -> toReport(
+									productId, from, until, transactions, allTransactions, account))
+							.onErrorResumeNext(failure -> failure instanceof AccountNotFoundException
+									? Single.just(toReport(
+											productId, from, until, transactions, allTransactions, null))
+									: Single.error(failure));
+				});
+	}
+
+	@Override
+	public Single<List<Transaction>> latestDebitCardMovements(String accountId) {
+		return accountProductPort.findById(accountId)
+				.flatMap(ignored -> latestMovements(accountId));
+	}
+
+	@Override
+	public Single<List<Transaction>> latestCreditCardMovements(String creditCardId) {
+		return creditProductPort.findById(creditCardId)
+				.flatMap(credit -> credit.creditType() == CreditType.CREDIT_CARD
+						? latestMovements(creditCardId)
+						: Single.error(new TransactionRuleViolationException(
+								"Recent card movements require a credit card product")));
+	}
+
 	/**
 	 * Processes an account deposit.
 	 *
@@ -120,6 +204,31 @@ public class TransactionService implements TransactionUseCase {
 	@Override
 	public Single<Transaction> withdraw(TransactionCommand command) {
 		return createAccountMovement(command, TransactionType.WITHDRAWAL);
+	}
+
+	@Override
+	public Single<TransferResult> transfer(TransferCommand command) {
+		if (command == null
+				|| command.sourceAccountId() == null
+				|| command.sourceAccountId().isBlank()
+				|| command.destinationAccountId() == null
+				|| command.destinationAccountId().isBlank()
+				|| command.sourceAccountId().equals(command.destinationAccountId())
+				|| command.amount() == null
+				|| command.amount().signum() <= 0) {
+			return Single.error(new TransactionRuleViolationException(
+					"Transfer requires different account identifiers and a positive amount"));
+		}
+
+		return Single.zip(
+						accountProductPort.findById(command.sourceAccountId()),
+						accountProductPort.findById(command.destinationAccountId()),
+						AccountPair::new)
+				.flatMap(accounts -> validateAccountMovement(accounts.source())
+						.andThen(validateAccountMovement(accounts.destination()))
+						.andThen(Single.defer(() -> countCurrentMonthMovements(accounts.source().id())))
+						.flatMap(count -> applyTransfer(command, accounts.source(), accounts.destination(),
+								commissionForMovement(count))));
 	}
 
 	/**
@@ -185,7 +294,9 @@ public class TransactionService implements TransactionUseCase {
 		}
 		return accountProductPort.findById(command.productId())
 				.flatMap(account -> validateAccountMovement(account)
-						.andThen(Single.defer(() -> applyNewAccountMovement(command, account, type))));
+						.andThen(Single.defer(() -> countCurrentMonthMovements(account.id())))
+						.flatMap(count -> applyNewAccountMovement(
+								command, account, type, commissionForMovement(count))));
 	}
 
 	/**
@@ -231,6 +342,191 @@ public class TransactionService implements TransactionUseCase {
 		return Completable.complete();
 	}
 
+	private ProductReport toReport(
+			String productId,
+			Instant from,
+			Instant until,
+			List<Transaction> transactions,
+			List<Transaction> allTransactions,
+			AccountProduct account) {
+		BigDecimal totalCredits = BigDecimal.ZERO;
+		BigDecimal totalDebits = BigDecimal.ZERO;
+		BigDecimal totalCommissions = BigDecimal.ZERO;
+		for (Transaction transaction : transactions) {
+			totalCommissions = totalCommissions.add(transaction.commission());
+			switch (transaction.transactionType()) {
+				case DEPOSIT, TRANSFER_IN, CREDIT_PAYMENT ->
+					totalCredits = totalCredits.add(transaction.amount());
+				case WITHDRAWAL, TRANSFER_OUT, CARD_CONSUMPTION ->
+					totalDebits = totalDebits.add(transaction.amount());
+			}
+		}
+		List<Transaction> newestFirst = transactions.stream()
+				.sorted(Comparator.comparing(Transaction::transactionDate).reversed())
+				.toList();
+		BigDecimal averageDailyBalance = account == null
+				? null
+				: calculateAverageDailyBalance(account, from, until, allTransactions);
+		BigDecimal minimumAverageDailyBalance = account != null
+				&& account.customerSegment() == com.bank.transaction.domain.CustomerSegment.VIP
+						? vipMinimumAverageDailyBalance
+						: null;
+		Boolean meetsVipAverageBalance = minimumAverageDailyBalance == null || averageDailyBalance == null
+				? null
+				: averageDailyBalance.compareTo(minimumAverageDailyBalance) >= 0;
+		return new ProductReport(
+				productId,
+				from,
+				until,
+				newestFirst,
+				totalCredits,
+				totalDebits,
+				totalCommissions,
+				averageDailyBalance,
+				minimumAverageDailyBalance,
+				meetsVipAverageBalance);
+	}
+
+	private BigDecimal calculateAverageDailyBalance(
+			AccountProduct account,
+			Instant from,
+			Instant until,
+			List<Transaction> transactions) {
+		if (account.openedAt().equals(Instant.EPOCH)) {
+			return null;
+		}
+
+		List<BalanceChange> changes = new java.util.ArrayList<>();
+		changes.add(new BalanceChange(account.openedAt(), account.openingBalance()));
+		for (Transaction transaction : transactions) {
+			if (transaction.productCategory() == ProductCategory.ACCOUNT) {
+				changes.add(new BalanceChange(
+						transaction.transactionDate(), accountBalanceChange(transaction)));
+			}
+		}
+		changes.sort(Comparator.comparing(BalanceChange::at));
+
+		BigDecimal balance = BigDecimal.ZERO;
+		BigDecimal weightedBalance = BigDecimal.ZERO;
+		Instant cursor = from;
+		for (BalanceChange change : changes) {
+			if (!change.at().isAfter(from)) {
+				balance = balance.add(change.amount());
+				continue;
+			}
+			if (!change.at().isBefore(until)) {
+				break;
+			}
+			weightedBalance = weightedBalance.add(
+					balance.multiply(durationSeconds(cursor, change.at())));
+			cursor = change.at();
+			balance = balance.add(change.amount());
+		}
+		weightedBalance = weightedBalance.add(balance.multiply(durationSeconds(cursor, until)));
+		return weightedBalance.divide(durationSeconds(from, until), 2, RoundingMode.HALF_UP);
+	}
+
+	private BigDecimal accountBalanceChange(Transaction transaction) {
+		return switch (transaction.transactionType()) {
+			case DEPOSIT -> transaction.amount().subtract(transaction.commission());
+			case WITHDRAWAL, TRANSFER_OUT -> transaction.amount().add(transaction.commission()).negate();
+			case TRANSFER_IN -> transaction.amount();
+			case CREDIT_PAYMENT, CARD_CONSUMPTION -> BigDecimal.ZERO;
+		};
+	}
+
+	private BigDecimal durationSeconds(Instant start, Instant end) {
+		Duration duration = Duration.between(start, end);
+		return BigDecimal.valueOf(duration.getSeconds())
+				.add(BigDecimal.valueOf(duration.getNano(), 9));
+	}
+
+	private Single<List<Transaction>> latestMovements(String productId) {
+		return persistencePort.findByProductId(productId)
+				.toList()
+				.map(transactions -> transactions.stream()
+						.sorted(Comparator.comparing(Transaction::transactionDate).reversed())
+						.limit(10)
+						.toList());
+	}
+
+	private BigDecimal commissionForMovement(long completedMovementsThisMonth) {
+		return completedMovementsThisMonth >= freeMovementsPerMonth
+				? commissionPerExcessMovement
+				: BigDecimal.ZERO;
+	}
+
+	private Single<TransferResult> applyTransfer(
+			TransferCommand command,
+			AccountProduct source,
+			AccountProduct destination,
+			BigDecimal commission) {
+		BigDecimal totalDebit = command.amount().add(commission);
+		if (source.balance().compareTo(totalDebit) < 0) {
+			return Single.error(new TransactionRuleViolationException("Insufficient account funds"));
+		}
+
+		BigDecimal sourceBalance = source.balance().subtract(totalDebit);
+		BigDecimal destinationBalance = destination.balance().add(command.amount());
+		String transferId = UUID.randomUUID().toString().replace("-", "");
+		Transaction debit = new Transaction(
+				UUID.randomUUID().toString().replace("-", ""),
+				source.id(),
+				ProductCategory.ACCOUNT,
+				TransactionType.TRANSFER_OUT,
+				command.amount(),
+				command.description(),
+				clock.instant(),
+				commission,
+				transferId);
+		Transaction credit = new Transaction(
+				UUID.randomUUID().toString().replace("-", ""),
+				destination.id(),
+				ProductCategory.ACCOUNT,
+				TransactionType.TRANSFER_IN,
+				command.amount(),
+				command.description(),
+				clock.instant(),
+				BigDecimal.ZERO,
+				transferId);
+
+		Completable restoreBalances = restoreBalances(source, destination);
+		Completable updateBalances = accountProductPort.updateBalance(source.id(), sourceBalance)
+				.andThen(accountProductPort.updateBalance(destination.id(), destinationBalance))
+				.onErrorResumeNext(failure -> restoreBalances
+						.onErrorResumeNext(restoreFailure -> {
+							failure.addSuppressed(restoreFailure);
+							return Completable.complete();
+						})
+						.andThen(Completable.error(failure)));
+
+		return updateBalances.andThen(compensateOnFailure(
+				saveTransferRecords(debit, credit, transferId, commission),
+				restoreBalances));
+	}
+
+	private Single<TransferResult> saveTransferRecords(
+			Transaction debit,
+			Transaction credit,
+			String transferId,
+			BigDecimal commission) {
+		return persistencePort.save(debit)
+				.flatMap(savedDebit -> persistencePort.save(credit)
+						.map(savedCredit -> new TransferResult(transferId, savedDebit, savedCredit, commission))
+						.onErrorResumeNext(failure -> persistencePort.deleteById(savedDebit.id())
+								.onErrorResumeNext(cleanupFailure -> {
+									failure.addSuppressed(cleanupFailure);
+									return Completable.complete();
+								})
+								.andThen(Single.error(failure))));
+	}
+
+	private Completable restoreBalances(AccountProduct source, AccountProduct destination) {
+		return Completable.mergeArray(
+				accountProductPort.updateBalance(source.id(), source.balance()),
+				accountProductPort.updateBalance(destination.id(), destination.balance()));
+	}
+
 	/**
 	 * Counts account movements from the start of this month to the next month.
 	 *
@@ -255,19 +551,21 @@ public class TransactionService implements TransactionUseCase {
 	private Single<Transaction> applyNewAccountMovement(
 			TransactionCommand command,
 			AccountProduct account,
-			TransactionType type) {
+			TransactionType type,
+			BigDecimal commission) {
 		BigDecimal newBalance = type == TransactionType.DEPOSIT
-				? account.balance().add(command.amount())
-				: account.balance().subtract(command.amount());
+				? account.balance().add(command.amount()).subtract(commission)
+				: account.balance().subtract(command.amount()).subtract(commission);
 		if (newBalance.signum() < 0) {
 			return Single.error(new TransactionRuleViolationException("Insufficient account funds"));
 		}
 
-		Transaction transaction = createTransaction(command, type);
+		Transaction transaction = createTransaction(command, type, commission, null);
 		return accountProductPort.updateBalance(account.id(), newBalance)
 				.andThen(compensateOnFailure(
 						persistencePort.save(transaction),
-						applyProductEffect(transaction, command.amount().negate())));
+						applyProductEffect(
+								transaction, command.amount().negate(), transaction.commission())));
 	}
 
 	/**
@@ -343,6 +641,10 @@ public class TransactionService implements TransactionUseCase {
 	 * @return updated transaction
 	 */
 	private Single<Transaction> updateTransaction(Transaction transaction, TransactionUpdate update) {
+		if (isTransfer(transaction.transactionType())) {
+			return Single.error(new TransactionRuleViolationException(
+					"Transfer records cannot be changed independently"));
+		}
 		Transaction updated = transaction.apply(update);
 		BigDecimal amountDifference = updated.amount().subtract(transaction.amount());
 		if (amountDifference.signum() == 0) {
@@ -361,10 +663,15 @@ public class TransactionService implements TransactionUseCase {
 	 * @return completion signal
 	 */
 	private Completable deleteTransaction(Transaction transaction) {
-		return applyProductEffect(transaction, transaction.amount().negate())
+		if (isTransfer(transaction.transactionType())) {
+			return Completable.error(new TransactionRuleViolationException(
+					"Transfer records cannot be deleted independently"));
+		}
+		return applyProductEffect(transaction, transaction.amount().negate(), transaction.commission())
 				.andThen(compensateCompletionOnFailure(
 						persistencePort.deleteById(transaction.id()),
-						applyProductEffect(transaction, transaction.amount())));
+						applyProductEffect(
+								transaction, transaction.amount(), transaction.commission().negate())));
 	}
 
 	/**
@@ -375,13 +682,26 @@ public class TransactionService implements TransactionUseCase {
 	 * @return completion signal after the external product update
 	 */
 	private Completable applyProductEffect(Transaction transaction, BigDecimal amountDelta) {
+		return applyProductEffect(transaction, amountDelta, BigDecimal.ZERO);
+	}
+
+	private Completable applyProductEffect(
+			Transaction transaction,
+			BigDecimal amountDelta,
+			BigDecimal commissionAdjustment) {
 		return switch (transaction.transactionType()) {
 			case DEPOSIT -> accountProductPort.findById(transaction.productId())
 					.flatMapCompletable(account -> updateAccountBalance(
-							account, account.balance().add(amountDelta)));
+							account, account.balance().add(amountDelta).add(commissionAdjustment)));
 			case WITHDRAWAL -> accountProductPort.findById(transaction.productId())
 					.flatMapCompletable(account -> updateAccountBalance(
-							account, account.balance().subtract(amountDelta)));
+							account, account.balance().subtract(amountDelta).add(commissionAdjustment)));
+			case TRANSFER_IN -> accountProductPort.findById(transaction.productId())
+					.flatMapCompletable(account -> updateAccountBalance(
+							account, account.balance().add(amountDelta).add(commissionAdjustment)));
+			case TRANSFER_OUT -> accountProductPort.findById(transaction.productId())
+					.flatMapCompletable(account -> updateAccountBalance(
+							account, account.balance().subtract(amountDelta).add(commissionAdjustment)));
 			case CREDIT_PAYMENT -> creditProductPort.findById(transaction.productId())
 					.flatMapCompletable(credit -> updateCreditBalances(
 							credit,
@@ -489,6 +809,14 @@ public class TransactionService implements TransactionUseCase {
 	 * @return validated transaction
 	 */
 	private Transaction createTransaction(TransactionCommand command, TransactionType type) {
+		return createTransaction(command, type, BigDecimal.ZERO, null);
+	}
+
+	private Transaction createTransaction(
+			TransactionCommand command,
+			TransactionType type,
+			BigDecimal commission,
+			String transferId) {
 		return new Transaction(
 				UUID.randomUUID().toString().replace("-", ""),
 				command.productId(),
@@ -496,6 +824,19 @@ public class TransactionService implements TransactionUseCase {
 				type,
 				command.amount(),
 				command.description(),
-				clock.instant());
+				clock.instant(),
+				commission,
+				transferId);
+	}
+
+	private boolean isTransfer(TransactionType transactionType) {
+		return transactionType == TransactionType.TRANSFER_IN
+				|| transactionType == TransactionType.TRANSFER_OUT;
+	}
+
+	private record AccountPair(AccountProduct source, AccountProduct destination) {
+	}
+
+	private record BalanceChange(Instant at, BigDecimal amount) {
 	}
 }

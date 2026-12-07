@@ -3,9 +3,14 @@ package com.bank.transaction.application.port.in;
 import com.bank.transaction.domain.Transaction;
 import com.bank.transaction.domain.TransactionCommand;
 import com.bank.transaction.domain.TransactionUpdate;
+import com.bank.transaction.domain.ProductReport;
+import com.bank.transaction.domain.TransferCommand;
+import com.bank.transaction.domain.TransferResult;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
+import java.time.Instant;
+import java.util.List;
 
 /**
  * Declares transaction operations exposed by the application.
@@ -35,6 +40,12 @@ public interface TransactionUseCase {
 	 */
 	Flowable<Transaction> findByProductId(String productId);
 
+	Single<ProductReport> reportByProduct(String productId, Instant from, Instant until);
+
+	Single<List<Transaction>> latestDebitCardMovements(String accountId);
+
+	Single<List<Transaction>> latestCreditCardMovements(String creditCardId);
+
 	/**
 	 * Processes a deposit into an account.
 	 *
@@ -50,6 +61,8 @@ public interface TransactionUseCase {
 	 * @return persisted transaction
 	 */
 	Single<Transaction> withdraw(TransactionCommand command);
+
+	Single<TransferResult> transfer(TransferCommand command);
 
 	/**
 	 * Processes a payment towards a credit product.
