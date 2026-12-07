@@ -8,8 +8,12 @@ import com.bank.transaction.domain.CreditProduct;
 import com.bank.transaction.domain.CreditType;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Single;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerOperator;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.Map;
+import org.springframework.cloud.client.loadbalancer.LoadBalanced;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Component;
@@ -23,6 +27,8 @@ import reactor.core.publisher.Mono;
 @Component
 public class CreditServiceWebClientAdapter implements CreditProductPort {
 
+	private final CircuitBreaker circuitBreaker = CircuitBreaker.ofDefaults("transaction-credit-service");
+
 	private final WebClient webClient;
 
 	/**
@@ -32,7 +38,7 @@ public class CreditServiceWebClientAdapter implements CreditProductPort {
 	 * @param serviceUrl Credit Service base URL
 	 */
 	public CreditServiceWebClientAdapter(
-			WebClient.Builder builder,
+			@LoadBalanced WebClient.Builder builder,
 			@Value("${services.credit.url}") String serviceUrl) {
 		this.webClient = builder.baseUrl(serviceUrl).build();
 	}
@@ -53,6 +59,8 @@ public class CreditServiceWebClientAdapter implements CreditProductPort {
 				.bodyToMono(CreditServiceResponse.class)
 				.switchIfEmpty(Mono.error(new CreditServiceUnavailableException(
 						"Credit service returned an empty product response")))
+				.timeout(Duration.ofSeconds(2))
+				.transformDeferred(CircuitBreakerOperator.of(circuitBreaker))
 				.onErrorMap(this::mapUnexpectedFailure);
 
 		return Single.fromPublisher(response.map(credit -> toDomain(id, credit)));
@@ -79,6 +87,8 @@ public class CreditServiceWebClientAdapter implements CreditProductPort {
 				.onStatus(HttpStatusCode::isError, this::mapServiceUnavailable)
 				.toBodilessEntity()
 				.then()
+				.timeout(Duration.ofSeconds(2))
+				.transformDeferred(CircuitBreakerOperator.of(circuitBreaker))
 				.onErrorMap(this::mapUnexpectedFailure);
 		return Completable.fromPublisher(response);
 	}

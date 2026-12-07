@@ -98,6 +98,31 @@ paths:
           description: Reversing the transaction would violate product balance rules
         '503':
           description: Account Service or Credit Service is unavailable
+  /transactions/transfer:
+    post:
+      tags:
+        - transactions
+      summary: Transfer funds between two accounts in this bank
+      operationId: createTransfer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+      responses:
+        '201':
+          description: Transfer processed with linked debit and credit movements
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferResult'
+        '404':
+          description: Source or destination account not found
+        '422':
+          description: Invalid transfer, insufficient funds, or account movement rule violated
+        '503':
+          description: Account Service is unavailable
   /transactions/deposit:
     post:
       tags:
@@ -227,6 +252,88 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/TransactionResponse'
+  /transactions/product/{productId}/report:
+    get:
+      tags:
+        - transactions
+      summary: Get transaction details and totals for a product and date range
+      operationId: getProductReport
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+        - name: until
+          in: query
+          required: true
+          description: Exclusive end of the range
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Product transaction report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductReport'
+        '422':
+          description: Invalid date range
+  /transactions/cards/debit/{accountId}/recent:
+    get:
+      tags:
+        - transactions
+      summary: Get the latest 10 movements for a debit card linked to an account
+      operationId: getRecentDebitCardMovements
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Recent debit-card movements
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TransactionResponse'
+        '404':
+          description: Account not found
+  /transactions/cards/credit/{creditCardId}/recent:
+    get:
+      tags:
+        - transactions
+      summary: Get the latest 10 movements for a credit card
+      operationId: getRecentCreditCardMovements
+      parameters:
+        - name: creditCardId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Recent credit-card movements
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TransactionResponse'
+        '404':
+          description: Credit card not found
+        '422':
+          description: Product is not a credit card
 
 components:
   schemas:
@@ -258,6 +365,86 @@ components:
         description:
           type: string
           example: "Updated ATM Withdrawal description"
+    TransferRequest:
+      type: object
+      required:
+        - sourceAccountId
+        - destinationAccountId
+        - amount
+      properties:
+        sourceAccountId:
+          type: string
+        destinationAccountId:
+          type: string
+        amount:
+          type: number
+          format: decimal
+          minimum: 0.01
+        description:
+          type: string
+    ProductReport:
+      type: object
+      required:
+        - productId
+        - from
+        - until
+        - transactions
+        - totalCredits
+        - totalDebits
+        - totalCommissions
+      properties:
+        productId:
+          type: string
+        from:
+          type: string
+          format: date-time
+        until:
+          type: string
+          format: date-time
+        transactions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransactionResponse'
+        totalCredits:
+          type: number
+          format: decimal
+        totalDebits:
+          type: number
+          format: decimal
+        totalCommissions:
+          type: number
+          format: decimal
+        averageDailyBalance:
+          type: number
+          format: decimal
+          nullable: true
+          description: Time-weighted account balance for the report interval; null when not applicable.
+        minimumAverageDailyBalance:
+          type: number
+          format: decimal
+          nullable: true
+          description: Required monthly average for VIP accounts; null for other products and profiles.
+        meetsVipAverageBalance:
+          type: boolean
+          nullable: true
+          description: Whether the VIP account average meets its configured minimum.
+    TransferResult:
+      type: object
+      required:
+        - transferId
+        - debit
+        - credit
+        - commission
+      properties:
+        transferId:
+          type: string
+        debit:
+          $ref: '#/components/schemas/TransactionResponse'
+        credit:
+          $ref: '#/components/schemas/TransactionResponse'
+        commission:
+          type: number
+          format: decimal
     TransactionResponse:
       type: object
       properties:
@@ -271,10 +458,15 @@ components:
           enum: [ACCOUNT, CREDIT]
         transactionType:
           type: string
-          enum: [DEPOSIT, WITHDRAWAL, CREDIT_PAYMENT, CARD_CONSUMPTION]
+          enum: [DEPOSIT, WITHDRAWAL, TRANSFER_OUT, TRANSFER_IN, CREDIT_PAYMENT, CARD_CONSUMPTION]
         amount:
           type: number
           format: decimal
+        commission:
+          type: number
+          format: decimal
+        transferId:
+          type: string
         description:
           type: string
         transactionDate:

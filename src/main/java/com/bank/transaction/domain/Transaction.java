@@ -21,7 +21,9 @@ public record Transaction(
 		TransactionType transactionType,
 		BigDecimal amount,
 		String description,
-		Instant transactionDate) {
+		Instant transactionDate,
+		BigDecimal commission,
+		String transferId) {
 
 	/**
 	 * Validates transaction identity, category, amount, and timestamp.
@@ -42,6 +44,27 @@ public record Transaction(
 		if (transactionDate == null) {
 			throw new IllegalArgumentException("Transaction date is required");
 		}
+		commission = commission == null ? BigDecimal.ZERO : commission;
+		if (commission.signum() < 0) {
+			throw new IllegalArgumentException("Transaction commission must not be negative");
+		}
+		boolean transfer = transactionType == TransactionType.TRANSFER_IN
+				|| transactionType == TransactionType.TRANSFER_OUT;
+		if (transfer != (transferId != null && !transferId.isBlank())) {
+			throw new IllegalArgumentException("Transfer movements require a shared transfer identifier");
+		}
+	}
+
+	public Transaction(
+			String id,
+			String productId,
+			ProductCategory productCategory,
+			TransactionType transactionType,
+			BigDecimal amount,
+			String description,
+			Instant transactionDate) {
+		this(id, productId, productCategory, transactionType, amount, description,
+				transactionDate, BigDecimal.ZERO, null);
 	}
 
 	/**
@@ -61,6 +84,8 @@ public record Transaction(
 				transactionType,
 				update.amount() == null ? amount : update.amount(),
 				update.description() == null ? description : update.description(),
-				transactionDate);
+				transactionDate,
+				commission,
+				transferId);
 	}
 }

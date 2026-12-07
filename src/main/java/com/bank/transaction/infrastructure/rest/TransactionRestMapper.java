@@ -3,10 +3,14 @@ package com.bank.transaction.infrastructure.rest;
 import com.bank.transaction.domain.Transaction;
 import com.bank.transaction.domain.TransactionCommand;
 import com.bank.transaction.domain.TransactionUpdate;
+import com.bank.transaction.domain.TransferCommand;
+import com.bank.transaction.domain.TransferResult;
 import com.bank.transaction.infrastructure.rest.generated.model.TransactionRequest;
 import com.bank.transaction.infrastructure.rest.generated.model.TransactionResponse;
 import com.bank.transaction.infrastructure.rest.generated.model.TransactionUpdateRequest;
+import com.bank.transaction.infrastructure.rest.generated.model.TransferRequest;
 import java.time.ZoneOffset;
+import java.time.OffsetDateTime;
 import org.springframework.stereotype.Component;
 
 /**
@@ -35,6 +39,14 @@ public class TransactionRestMapper {
 		return new TransactionUpdate(request.getAmount(), request.getDescription());
 	}
 
+	public TransferCommand toTransferCommand(TransferRequest request) {
+		return new TransferCommand(
+				request.getSourceAccountId(),
+				request.getDestinationAccountId(),
+				request.getAmount(),
+				request.getDescription());
+	}
+
 	/**
 	 * Converts a transaction domain object into its generated API response.
 	 *
@@ -50,7 +62,33 @@ public class TransactionRestMapper {
 				.transactionType(TransactionResponse.TransactionTypeEnum.valueOf(
 						transaction.transactionType().name()))
 				.amount(transaction.amount())
+				.commission(transaction.commission())
+				.transferId(transaction.transferId())
 				.description(transaction.description())
 				.transactionDate(transaction.transactionDate().atOffset(ZoneOffset.UTC));
+	}
+
+	public com.bank.transaction.infrastructure.rest.generated.model.ProductReport toResponse(
+			com.bank.transaction.domain.ProductReport report) {
+		return new com.bank.transaction.infrastructure.rest.generated.model.ProductReport()
+				.productId(report.productId())
+				.from(OffsetDateTime.ofInstant(report.from(), ZoneOffset.UTC))
+				.until(OffsetDateTime.ofInstant(report.until(), ZoneOffset.UTC))
+				.transactions(report.transactions().stream().map(this::toResponse).toList())
+				.totalCredits(report.totalCredits())
+				.totalDebits(report.totalDebits())
+				.totalCommissions(report.totalCommissions())
+				.averageDailyBalance(report.averageDailyBalance())
+				.minimumAverageDailyBalance(report.minimumAverageDailyBalance())
+				.meetsVipAverageBalance(report.meetsVipAverageBalance());
+	}
+
+	public com.bank.transaction.infrastructure.rest.generated.model.TransferResult toResponse(
+			TransferResult result) {
+		return new com.bank.transaction.infrastructure.rest.generated.model.TransferResult()
+				.transferId(result.transferId())
+				.debit(toResponse(result.debit()))
+				.credit(toResponse(result.credit()))
+				.commission(result.commission());
 	}
 }

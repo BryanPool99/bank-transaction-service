@@ -31,7 +31,11 @@ public class TransactionDocument {
 
 	private BigDecimal amount;
 
+	private BigDecimal commission;
+
 	private String description;
+
+	private String transferId;
 
 	@Indexed
 	private Instant transactionDate;
@@ -49,7 +53,9 @@ public class TransactionDocument {
 		document.productCategory = transaction.productCategory();
 		document.transactionType = transaction.transactionType();
 		document.amount = transaction.amount();
+		document.commission = transaction.commission();
 		document.description = transaction.description();
+		document.transferId = transaction.transferId();
 		document.transactionDate = transaction.transactionDate();
 		return document;
 	}
@@ -67,7 +73,9 @@ public class TransactionDocument {
 				transactionType,
 				amount,
 				description,
-				transactionDate);
+				transactionDate,
+				commission,
+				transferId);
 	}
 
 }
