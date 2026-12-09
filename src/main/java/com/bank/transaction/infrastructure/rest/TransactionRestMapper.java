@@ -26,7 +26,11 @@ public class TransactionRestMapper {
 	 * @return domain transaction command
 	 */
 	public TransactionCommand toCommand(TransactionRequest request) {
-		return new TransactionCommand(request.getProductId(), request.getAmount(), request.getDescription());
+		return new TransactionCommand(
+				request.getProductId(),
+				request.getAmount(),
+				request.getDescription(),
+				request.getSourceAccountId());
 	}
 
 	/**

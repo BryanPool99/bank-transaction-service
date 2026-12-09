@@ -182,6 +182,10 @@ paths:
       tags:
         - transactions
       summary: Make a payment towards a credit or credit card
+      description: >-
+        When sourceAccountId is supplied the payment is funded from that account, which allows a
+        customer to pay any third-party credit product. Without a source account only the credit
+        balances are updated.
       operationId: createCreditPayment
       requestBody:
         required: true
@@ -199,11 +203,11 @@ paths:
         '400':
           description: Request fields do not satisfy the schema
         '404':
-          description: Credit product not found
+          description: Credit product or source account not found
         '422':
-          description: Payment amount exceeds outstanding debt
+          description: Payment amount exceeds outstanding debt or the source account cannot fund it
         '503':
-          description: Credit Service is unavailable
+          description: Credit Service or Account Service is unavailable
   /transactions/card-consumption:
     post:
       tags:
@@ -354,6 +358,11 @@ components:
         description:
           type: string
           example: "ATM Withdrawal"
+        sourceAccountId:
+          type: string
+          nullable: true
+          description: Account used to fund a third-party credit payment.
+          example: "65f1a2b3c4d5e6f7a8b9c0d3"
     TransactionUpdateRequest:
       type: object
       properties:
@@ -458,7 +467,7 @@ components:
           enum: [ACCOUNT, CREDIT]
         transactionType:
           type: string
-          enum: [DEPOSIT, WITHDRAWAL, TRANSFER_OUT, TRANSFER_IN, CREDIT_PAYMENT, CARD_CONSUMPTION]
+          enum: [DEPOSIT, WITHDRAWAL, TRANSFER_OUT, TRANSFER_IN, CREDIT_PAYMENT_DEBIT, CREDIT_PAYMENT, CARD_CONSUMPTION]
         amount:
           type: number
           format: decimal
