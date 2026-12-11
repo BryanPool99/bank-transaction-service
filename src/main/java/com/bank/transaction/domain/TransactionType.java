@@ -8,6 +8,7 @@ public enum TransactionType {
 	WITHDRAWAL(ProductCategory.ACCOUNT),
 	TRANSFER_OUT(ProductCategory.ACCOUNT),
 	TRANSFER_IN(ProductCategory.ACCOUNT),
+	CREDIT_PAYMENT_DEBIT(ProductCategory.ACCOUNT),
 	CREDIT_PAYMENT(ProductCategory.CREDIT),
 	CARD_CONSUMPTION(ProductCategory.CREDIT);
 

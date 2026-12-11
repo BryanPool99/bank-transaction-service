@@ -50,8 +50,14 @@ public record Transaction(
 		}
 		boolean transfer = transactionType == TransactionType.TRANSFER_IN
 				|| transactionType == TransactionType.TRANSFER_OUT;
-		if (transfer != (transferId != null && !transferId.isBlank())) {
-			throw new IllegalArgumentException("Transfer movements require a shared transfer identifier");
+		boolean paymentDebit = transactionType == TransactionType.CREDIT_PAYMENT_DEBIT;
+		boolean linkedPayment = transactionType == TransactionType.CREDIT_PAYMENT;
+		boolean hasLink = transferId != null && !transferId.isBlank();
+		if ((transfer || paymentDebit) && !hasLink) {
+			throw new IllegalArgumentException("Linked movements require a shared operation identifier");
+		}
+		if (!transfer && !paymentDebit && !linkedPayment && hasLink) {
+			throw new IllegalArgumentException("Only linked movements may carry an operation identifier");
 		}
 	}
 

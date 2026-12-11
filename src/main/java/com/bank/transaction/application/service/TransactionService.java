@@ -234,11 +234,17 @@ public class TransactionService implements TransactionUseCase {
 	/**
 	 * Processes a payment towards an existing credit debt.
 	 *
+	 * <p>When a source account is supplied the payment is funded from that account,
+	 * which allows a customer to pay a third-party credit product.</p>
+	 *
 	 * @param command transaction data
 	 * @return saved credit payment
 	 */
 	@Override
 	public Single<Transaction> payCredit(TransactionCommand command) {
+		if (command != null && command.sourceAccountId() != null && !command.sourceAccountId().isBlank()) {
+			return payCreditFromAccount(command);
+		}
 		return createCreditMovement(command, TransactionType.CREDIT_PAYMENT);
 	}
 
@@ -357,7 +363,7 @@ public class TransactionService implements TransactionUseCase {
 			switch (transaction.transactionType()) {
 				case DEPOSIT, TRANSFER_IN, CREDIT_PAYMENT ->
 					totalCredits = totalCredits.add(transaction.amount());
-				case WITHDRAWAL, TRANSFER_OUT, CARD_CONSUMPTION ->
+				case WITHDRAWAL, TRANSFER_OUT, CARD_CONSUMPTION, CREDIT_PAYMENT_DEBIT ->
 					totalDebits = totalDebits.add(transaction.amount());
 			}
 		}
@@ -430,6 +436,7 @@ public class TransactionService implements TransactionUseCase {
 		return switch (transaction.transactionType()) {
 			case DEPOSIT -> transaction.amount().subtract(transaction.commission());
 			case WITHDRAWAL, TRANSFER_OUT -> transaction.amount().add(transaction.commission()).negate();
+			case CREDIT_PAYMENT_DEBIT -> transaction.amount().add(transaction.commission()).negate();
 			case TRANSFER_IN -> transaction.amount();
 			case CREDIT_PAYMENT, CARD_CONSUMPTION -> BigDecimal.ZERO;
 		};
@@ -634,6 +641,136 @@ public class TransactionService implements TransactionUseCase {
 	}
 
 	/**
+	 * Funds a third-party credit payment from the payer's account.
+	 *
+	 * @param command transaction data including the source account
+	 * @return saved credit payment
+	 */
+	private Single<Transaction> payCreditFromAccount(TransactionCommand command) {
+		TransactionRuleViolationException validationError = validateCommand(command);
+		if (validationError != null) {
+			return Single.error(validationError);
+		}
+		if (command.sourceAccountId().equals(command.productId())) {
+			return Single.error(new TransactionRuleViolationException(
+					"Source account and credit product must be different"));
+		}
+		return Single.zip(
+						creditProductPort.findById(command.productId()),
+						accountProductPort.findById(command.sourceAccountId()),
+						CreditAccountPair::new)
+				.flatMap(pair -> validateAccountMovement(pair.account())
+						.andThen(Single.defer(() -> countCurrentMonthMovements(pair.account().id())))
+						.flatMap(count -> applyThirdPartyPayment(
+								command, pair.credit(), pair.account(), commissionForMovement(count))));
+	}
+
+	/**
+	 * Validates the payer balance and credit debt, then moves the funds and records both movements.
+	 *
+	 * @param command transaction data
+	 * @param credit target credit product
+	 * @param account payer account
+	 * @param commission movement commission charged to the payer account
+	 * @return saved credit payment
+	 */
+	private Single<Transaction> applyThirdPartyPayment(
+			TransactionCommand command,
+			CreditProduct credit,
+			AccountProduct account,
+			BigDecimal commission) {
+		if (credit.creditType() == null
+				|| credit.availableBalance() == null
+				|| credit.outstandingDebt() == null
+				|| credit.creditLimit() == null) {
+			return Single.error(new CreditServiceUnavailableException(
+					"Credit service returned an incomplete credit product"));
+		}
+		if (command.amount().compareTo(credit.outstandingDebt()) > 0) {
+			return Single.error(new TransactionRuleViolationException(
+					"Credit payment must not exceed the outstanding debt"));
+		}
+		BigDecimal totalDebit = command.amount().add(commission);
+		if (account.balance().compareTo(totalDebit) < 0) {
+			return Single.error(new TransactionRuleViolationException("Insufficient account funds"));
+		}
+		BigDecimal newAccountBalance = account.balance().subtract(totalDebit);
+		BigDecimal newAvailableBalance = credit.availableBalance().add(command.amount());
+		BigDecimal newOutstandingDebt = credit.outstandingDebt().subtract(command.amount());
+
+		String paymentId = UUID.randomUUID().toString().replace("-", "");
+		Transaction accountDebit = new Transaction(
+				UUID.randomUUID().toString().replace("-", ""),
+				account.id(),
+				ProductCategory.ACCOUNT,
+				TransactionType.CREDIT_PAYMENT_DEBIT,
+				command.amount(),
+				command.description(),
+				clock.instant(),
+				commission,
+				paymentId);
+		Transaction creditPayment = new Transaction(
+				UUID.randomUUID().toString().replace("-", ""),
+				credit.id(),
+				ProductCategory.CREDIT,
+				TransactionType.CREDIT_PAYMENT,
+				command.amount(),
+				command.description(),
+				clock.instant(),
+				BigDecimal.ZERO,
+				paymentId);
+
+		Completable restore = restoreThirdPartyBalances(account, credit);
+		Completable updateBalances = accountProductPort.updateBalance(account.id(), newAccountBalance)
+				.andThen(creditProductPort.updateBalances(
+						credit.id(), newAvailableBalance, newOutstandingDebt))
+				.onErrorResumeNext(failure -> restore
+						.onErrorResumeNext(restoreFailure -> {
+							failure.addSuppressed(restoreFailure);
+							return Completable.complete();
+						})
+						.andThen(Completable.error(failure)));
+
+		return updateBalances.andThen(compensateOnFailure(
+				saveThirdPartyRecords(accountDebit, creditPayment),
+				restore));
+	}
+
+	/**
+	 * Persists the payer debit and the credit payment, removing the debit if the payment fails.
+	 *
+	 * @param accountDebit payer account movement
+	 * @param creditPayment credit payment movement
+	 * @return saved credit payment
+	 */
+	private Single<Transaction> saveThirdPartyRecords(
+			Transaction accountDebit,
+			Transaction creditPayment) {
+		return persistencePort.save(accountDebit)
+				.flatMap(savedDebit -> persistencePort.save(creditPayment)
+						.onErrorResumeNext(failure -> persistencePort.deleteById(savedDebit.id())
+								.onErrorResumeNext(cleanupFailure -> {
+									failure.addSuppressed(cleanupFailure);
+									return Completable.complete();
+								})
+								.andThen(Single.error(failure))));
+	}
+
+	/**
+	 * Restores the payer account balance and the credit balances.
+	 *
+	 * @param account payer account before the payment
+	 * @param credit credit product before the payment
+	 * @return completion signal
+	 */
+	private Completable restoreThirdPartyBalances(AccountProduct account, CreditProduct credit) {
+		return Completable.mergeArray(
+				accountProductPort.updateBalance(account.id(), account.balance()),
+				creditProductPort.updateBalances(
+						credit.id(), credit.availableBalance(), credit.outstandingDebt()));
+	}
+
+	/**
 	 * Applies an amount change to the associated product before saving the record.
 	 *
 	 * @param transaction existing transaction
@@ -641,9 +778,9 @@ public class TransactionService implements TransactionUseCase {
 	 * @return updated transaction
 	 */
 	private Single<Transaction> updateTransaction(Transaction transaction, TransactionUpdate update) {
-		if (isTransfer(transaction.transactionType())) {
+		if (isLinked(transaction)) {
 			return Single.error(new TransactionRuleViolationException(
-					"Transfer records cannot be changed independently"));
+					"Linked records cannot be changed independently"));
 		}
 		Transaction updated = transaction.apply(update);
 		BigDecimal amountDifference = updated.amount().subtract(transaction.amount());
@@ -663,9 +800,9 @@ public class TransactionService implements TransactionUseCase {
 	 * @return completion signal
 	 */
 	private Completable deleteTransaction(Transaction transaction) {
-		if (isTransfer(transaction.transactionType())) {
+		if (isLinked(transaction)) {
 			return Completable.error(new TransactionRuleViolationException(
-					"Transfer records cannot be deleted independently"));
+					"Linked records cannot be deleted independently"));
 		}
 		return applyProductEffect(transaction, transaction.amount().negate(), transaction.commission())
 				.andThen(compensateCompletionOnFailure(
@@ -700,6 +837,9 @@ public class TransactionService implements TransactionUseCase {
 					.flatMapCompletable(account -> updateAccountBalance(
 							account, account.balance().add(amountDelta).add(commissionAdjustment)));
 			case TRANSFER_OUT -> accountProductPort.findById(transaction.productId())
+					.flatMapCompletable(account -> updateAccountBalance(
+							account, account.balance().subtract(amountDelta).add(commissionAdjustment)));
+			case CREDIT_PAYMENT_DEBIT -> accountProductPort.findById(transaction.productId())
 					.flatMapCompletable(account -> updateAccountBalance(
 							account, account.balance().subtract(amountDelta).add(commissionAdjustment)));
 			case CREDIT_PAYMENT -> creditProductPort.findById(transaction.productId())
@@ -829,12 +969,20 @@ public class TransactionService implements TransactionUseCase {
 				transferId);
 	}
 
-	private boolean isTransfer(TransactionType transactionType) {
-		return transactionType == TransactionType.TRANSFER_IN
-				|| transactionType == TransactionType.TRANSFER_OUT;
+	private boolean isLinked(Transaction transaction) {
+		TransactionType type = transaction.transactionType();
+		boolean transfer = type == TransactionType.TRANSFER_IN
+				|| type == TransactionType.TRANSFER_OUT;
+		boolean payment = type == TransactionType.CREDIT_PAYMENT
+				|| type == TransactionType.CREDIT_PAYMENT_DEBIT;
+		return transfer || (payment && transaction.transferId() != null
+				&& !transaction.transferId().isBlank());
 	}
 
 	private record AccountPair(AccountProduct source, AccountProduct destination) {
+	}
+
+	private record CreditAccountPair(CreditProduct credit, AccountProduct account) {
 	}
 
 	private record BalanceChange(Instant at, BigDecimal amount) {
