@@ -256,8 +256,7 @@ class TransactionServiceTest {
 	 * Rejects a payment larger than the credit product's outstanding debt.
 	 */
 	@Test
-	void creditPaymentCannotExceedOutstandingDebt() {
-		CreditProduct credit = new CreditProduct(
+	void creditPaymentCannotExceedOutstandingDebt() {		CreditProduct credit = new CreditProduct(
 				"credit-1",
 				CreditType.PERSONAL,
 				new BigDecimal("1000.00"),
@@ -270,6 +269,79 @@ class TransactionServiceTest {
 				() -> transactionService.payCredit(command("credit-1", "600.00")).blockingGet());
 
 		verify(creditProductPort, never()).updateBalances(anyString(), any(BigDecimal.class), any(BigDecimal.class));
+		verify(persistencePort, never()).save(any(Transaction.class));
+	}
+
+	/**
+	 * Debits the payer account and records both legs of a third-party credit payment.
+	 */
+	@Test
+	void thirdPartyCreditPaymentDebitsSourceAccountAndUpdatesCredit() {
+		CreditProduct credit = new CreditProduct(
+				"credit-2",
+				CreditType.PERSONAL,
+				new BigDecimal("1000.00"),
+				new BigDecimal("500.00"),
+				new BigDecimal("500.00"));
+		AccountProduct account = new AccountProduct(
+				"payer-account", AccountType.CHECKING, new BigDecimal("200.00"), null, null);
+		when(creditProductPort.findById("credit-2")).thenReturn(Single.just(credit));
+		when(accountProductPort.findById("payer-account")).thenReturn(Single.just(account));
+		when(persistencePort.countAccountMovements(eq("payer-account"), any(), any()))
+				.thenReturn(Single.just(0L));
+		when(accountProductPort.updateBalance(eq("payer-account"), any(BigDecimal.class)))
+				.thenReturn(Completable.complete());
+		when(creditProductPort.updateBalances(eq("credit-2"), any(BigDecimal.class), any(BigDecimal.class)))
+				.thenReturn(Completable.complete());
+		when(persistencePort.save(any(Transaction.class)))
+				.thenAnswer(invocation -> Single.just(invocation.getArgument(0)));
+
+		transactionService.payCredit(new TransactionCommand(
+						"credit-2", new BigDecimal("100.00"), "third party payment", "payer-account"))
+				.test()
+				.assertValue(transaction -> transaction.transactionType() == TransactionType.CREDIT_PAYMENT
+						&& "credit-2".equals(transaction.productId())
+						&& transaction.transferId() != null)
+				.assertComplete()
+				.assertNoErrors();
+
+		verify(accountProductPort).updateBalance("payer-account", new BigDecimal("100.00"));
+		verify(creditProductPort).updateBalances(
+				"credit-2", new BigDecimal("600.00"), new BigDecimal("400.00"));
+		ArgumentCaptor<Transaction> saved = ArgumentCaptor.forClass(Transaction.class);
+		verify(persistencePort, Mockito.times(2)).save(saved.capture());
+		org.junit.jupiter.api.Assertions.assertTrue(saved.getAllValues().stream()
+				.anyMatch(transaction -> transaction.transactionType() == TransactionType.CREDIT_PAYMENT_DEBIT
+						&& "payer-account".equals(transaction.productId())));
+	}
+
+	/**
+	 * Rejects a third-party payment when the payer account has insufficient funds.
+	 */
+	@Test
+	void thirdPartyCreditPaymentRejectsInsufficientAccountFunds() {
+		CreditProduct credit = new CreditProduct(
+				"credit-2",
+				CreditType.PERSONAL,
+				new BigDecimal("1000.00"),
+				new BigDecimal("500.00"),
+				new BigDecimal("500.00"));
+		AccountProduct account = new AccountProduct(
+				"payer-account", AccountType.CHECKING, new BigDecimal("50.00"), null, null);
+		when(creditProductPort.findById("credit-2")).thenReturn(Single.just(credit));
+		when(accountProductPort.findById("payer-account")).thenReturn(Single.just(account));
+		when(persistencePort.countAccountMovements(eq("payer-account"), any(), any()))
+				.thenReturn(Single.just(0L));
+
+		assertThrows(
+				TransactionRuleViolationException.class,
+				() -> transactionService.payCredit(new TransactionCommand(
+						"credit-2", new BigDecimal("100.00"), "third party payment", "payer-account"))
+						.blockingGet());
+
+		verify(accountProductPort, never()).updateBalance(anyString(), any(BigDecimal.class));
+		verify(creditProductPort, never()).updateBalances(
+				anyString(), any(BigDecimal.class), any(BigDecimal.class));
 		verify(persistencePort, never()).save(any(Transaction.class));
 	}
 
